@@ -813,20 +813,17 @@ impl IGroup {
 /// its component is placed at least `MIN_INSTANCES` times (and the copies add up to `MIN_INSTANCED_TRIANGLES`) by placements that draw the same way: shown, not mirrored,
 /// no Dynamic Component attributes, not face-me, and (when tags have line styles) untagged. A component is when what
 /// it draws is plain: no pictures, painted vertices or unwrapped faces, no line weights of its own, and it has
-/// triangles. Anything else stays in the flat lists, so the scene holds it as it always did. With anything hidden
-/// nothing is (View > Hidden Geometry draws the hidden things' lines from the whole expanded model).
+/// triangles. Anything else stays in the flat lists, so the scene holds it as it always did. Hidden Geometry gets
+/// its lines separately from the full model in `ghost_edges`, independent of which placements are instanced.
 fn plan_instancing(root: &Model) -> Option<(std::collections::HashSet<u32>, Vec<IGroup>)> {
     use std::collections::{BTreeMap, HashSet};
-    if any_hidden(root) {
-        return None;
-    }
     let mut by_def: BTreeMap<u32, Vec<(u32, glam::DMat4)>> = BTreeMap::new();
     for (id, inst) in &root.instances {
         let Some(def) = root.definitions.get(&inst.def) else { continue };
         if def.face_me || !def.attrs.is_empty() || !inst.attrs.is_empty() {
             continue;
         }
-        if !root.tag_visible(&inst.tag) || !root.group_visible(inst.parent) || (inst.tag.is_some() && !root.drafting.tag_styles.is_empty()) {
+        if inst.hidden || !root.tag_visible(&inst.tag) || !root.group_visible(inst.parent) || (inst.tag.is_some() && !root.drafting.tag_styles.is_empty()) {
             continue;
         }
         let t = inst.transform;
@@ -1536,6 +1533,21 @@ mod instancing_tests {
         (pos, own, edges, eown, soft)
     }
 
+    fn assert_same_drawing(flat: &Bulk, inst: &Bulk) {
+        let (mut pos, mut own, mut edges, mut eown, soft) = expand(inst);
+        pos.extend_from_slice(f32s(inst, "positions"));
+        own.extend_from_slice(u32s(inst, "triFace"));
+        edges.extend_from_slice(f32s(inst, "edges"));
+        eown.extend_from_slice(u32s(inst, "edgeIds"));
+        same(&by_owner::<9>(&pos, &own), &by_owner::<9>(f32s(flat, "positions"), u32s(flat, "triFace")));
+        same(&by_owner::<6>(&edges, &eown), &by_owner::<6>(f32s(flat, "edges"), u32s(flat, "edgeIds")));
+        assert_eq!(soft.len() + f32s(inst, "softEdges").len(), f32s(flat, "softEdges").len());
+        // the model's own faces and edges (what is picked and measured) are the same either way
+        assert_eq!(flat.faces.len(), inst.faces.len());
+        assert_eq!(flat.edges.len(), inst.edges.len());
+        assert_eq!(f32s(inst, "ghostEdges"), f32s(flat, "ghostEdges"));
+    }
+
     #[test]
     fn instanced_scene_expands_to_the_flat_scenes_triangles_and_lines() {
         let model = crate::bigfix::site(3, 300);
@@ -1547,17 +1559,7 @@ mod instancing_tests {
         assert_eq!(scene["instanced"][0]["count"], 300);
         // only the ground is left in the flat lists
         assert_eq!(u32s(&inst, "triFace").len(), 2);
-        let (mut pos, mut own, mut edges, mut eown, soft) = expand(&inst);
-        pos.extend_from_slice(f32s(&inst, "positions"));
-        own.extend_from_slice(u32s(&inst, "triFace"));
-        edges.extend_from_slice(f32s(&inst, "edges"));
-        eown.extend_from_slice(u32s(&inst, "edgeIds"));
-        same(&by_owner::<9>(&pos, &own), &by_owner::<9>(f32s(&flat, "positions"), u32s(&flat, "triFace")));
-        same(&by_owner::<6>(&edges, &eown), &by_owner::<6>(f32s(&flat, "edges"), u32s(&flat, "edgeIds")));
-        assert_eq!(soft.len() + f32s(&inst, "softEdges").len(), f32s(&flat, "softEdges").len());
-        // the model's own faces and edges (what is picked and measured) are the same either way
-        assert_eq!(flat.faces.len(), inst.faces.len());
-        assert_eq!(flat.edges.len(), inst.edges.len());
+        assert_same_drawing(&flat, &inst);
         // much less is sent
         assert!(inst.instanced[0].tris.tri_face.len() > 50);
         assert!(f32s(&inst, "positions").len() * 20 < f32s(&flat, "positions").len());
@@ -1583,12 +1585,47 @@ mod instancing_tests {
         pos.extend_from_slice(f32s(&b, "positions"));
         own.extend_from_slice(u32s(&b, "triFace"));
         same(&by_owner::<9>(&pos, &own), &by_owner::<9>(f32s(&flat, "positions"), u32s(&flat, "triFace")));
-        m.instances.get_mut(&ids[2]).unwrap().hidden = true;
-        assert!(build_parts_with(&m, None, true).1.instanced.is_empty(), "anything hidden: the flat scene");
         // a component open for editing is drawn in place
         let m = crate::bigfix::site(3, 300);
         let def = *m.definitions.keys().next().unwrap();
         assert!(build_parts_with(&m, Some(def), true).1.instanced.is_empty());
+    }
+
+    #[test]
+    fn hiding_geometry_keeps_visible_copies_instanced() {
+        let mut m = crate::bigfix::site(3, 300);
+        // Hiding the ground must not flatten the trees.
+        m.faces.values_mut().next().unwrap().hidden = true;
+        m.edges.values_mut().next().unwrap().hidden = true;
+        let (_, inst) = build_parts_with(&m, None, true);
+        assert_eq!(inst.instanced[0].ids.len(), 300);
+        assert!(!f32s(&inst, "ghostEdges").is_empty());
+        assert_same_drawing(&build_parts_with(&m, None, false).1, &inst);
+
+        // Hidden copies have ghost lines, but no selectable triangles or edges.
+        let ids: Vec<_> = m.instances.keys().copied().collect();
+        m.instances.get_mut(&ids[0]).unwrap().hidden = true;
+        let group = m.begin_group("Hidden trees".into());
+        m.active_group = None;
+        m.groups.get_mut(&group).unwrap().hidden = true;
+        m.instances.get_mut(&ids[1]).unwrap().parent = Some(group);
+        let (_, inst) = build_parts_with(&m, None, true);
+        assert_eq!(inst.instanced[0].ids.len(), 298);
+        for id in &ids[..2] {
+            assert!(!inst.instanced[0].ids.contains(id));
+            assert!(!u32s(&inst, "triFace").contains(id));
+            assert!(!u32s(&inst, "edgeIds").contains(id));
+        }
+        assert_same_drawing(&build_parts_with(&m, None, false).1, &inst);
+        assert!(inst.layout.is_none());
+
+        // Only visible copies count toward the instancing threshold.
+        for id in &ids[2..40] {
+            m.instances.get_mut(id).unwrap().hidden = true;
+        }
+        assert!(plan_instancing(&m).is_none());
+        m.unhide_all();
+        assert_eq!(plan_instancing(&m).unwrap().0.len(), 300);
     }
 
     #[test]
